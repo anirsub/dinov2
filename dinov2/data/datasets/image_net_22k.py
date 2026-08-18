@@ -17,7 +17,6 @@ import numpy as np
 
 from .extended import ExtendedVisionDataset
 
-
 _Labels = int
 
 _DEFAULT_MMAP_CACHE_SIZE = 16  # Warning: This can exhaust file descriptors
