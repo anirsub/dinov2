@@ -20,7 +20,6 @@ from torch.nn.init import trunc_normal_
 
 from dinov2.layers import Mlp, PatchEmbed, SwiGLUFFNFused, MemEffAttention, NestedTensorBlock as Block
 
-
 logger = logging.getLogger("dinov2")
 
 
@@ -235,6 +234,12 @@ class DinoVisionTransformer(nn.Module):
         return x
 
     def forward_features_list(self, x_list, masks_list):
+        # update here to get around XFORMERS requirements
+        from dinov2.layers.block import XFORMERS_AVAILABLE
+
+        if not XFORMERS_AVAILABLE:
+            return [self.forward_features(x, masks) for x, masks in zip(x_list, masks_list)]
+
         x = [self.prepare_tokens_with_masks(x, masks) for x, masks in zip(x_list, masks_list)]
         for blk in self.blocks:
             x = blk(x)
@@ -408,6 +413,20 @@ def vit_large(patch_size=16, num_register_tokens=0, in_chans=3, channel_adaptive
     )
     return model
 
+def vit_huge(patch_size=16, num_register_tokens=0, in_chans=3, channel_adaptive=False, **kwargs):
+    model = DinoVisionTransformer(
+        patch_size=patch_size,
+        embed_dim=1280,
+        depth=32,
+        num_heads=16,
+        mlp_ratio=4,
+        block_fn=partial(Block, attn_class=MemEffAttention),
+        num_register_tokens=num_register_tokens,
+        in_chans=in_chans,
+        channel_adaptive=channel_adaptive,
+        **kwargs,
+    )
+    return model
 
 def vit_giant2(patch_size=16, num_register_tokens=0, in_chans=3, channel_adaptive=False, **kwargs):
     """

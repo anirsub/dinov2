@@ -16,7 +16,14 @@ from torch.distributed.fsdp import MixedPrecision
 from torch.distributed.fsdp import StateDictType
 from torch.distributed.fsdp.sharded_grad_scaler import ShardedGradScaler
 from torch.distributed.fsdp.wrap import ModuleWrapPolicy
-from torch.distributed.fsdp._runtime_utils import _reshard
+
+try:
+    from torch.distributed.fsdp._runtime_utils import _reshard
+
+    _RESHARD_AVAILABLE = True
+except Exception:  # noqa BLE001
+    _reshard = None
+    _RESHARD_AVAILABLE = False
 
 
 def get_fsdp_wrapper(model_cfg, modules_to_wrap=set()):
@@ -64,6 +71,8 @@ def is_sharded_fsdp(x):
 
 def free_if_fsdp(x):
     if is_sharded_fsdp(x):
+        if not _RESHARD_AVAILABLE or not hasattr(x, "_handles"):
+            return
         handles = x._handles
         true_list = [True for h in handles]
         _reshard(x, handles, true_list)

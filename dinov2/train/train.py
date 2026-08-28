@@ -3,6 +3,16 @@
 # This source code is licensed under the Apache License, Version 2.0
 # found in the LICENSE file in the root directory of this source tree.
 
+import os, sys
+sys.stderr.write(
+    f"[LAUNCHCHK pid={os.getpid()} ppid={os.getppid()}] "
+    f"RANK={os.environ.get('RANK')} "
+    f"WORLD_SIZE={os.environ.get('WORLD_SIZE')} "
+    f"LOCAL_RANK={os.environ.get('LOCAL_RANK')} "
+    f"GROUP_RANK={os.environ.get('GROUP_RANK')} "
+    f"TORCHELASTIC_RUN_ID={os.environ.get('TORCHELASTIC_RUN_ID')}\n")
+sys.stderr.flush()
+
 import argparse
 import logging
 import math
@@ -13,7 +23,13 @@ from fvcore.common.checkpoint import PeriodicCheckpointer
 import torch
 
 from dinov2.data import SamplerType, make_data_loader, make_dataset
-from dinov2.data import collate_data_and_cast, DataAugmentationDINO, CellAugmentationDINO, MaskingGenerator
+from dinov2.data import (
+    collate_data_and_cast,
+    DataAugmentationDINO,
+    CellAugmentationDINO,
+    PathAugmentationDINO,
+    MaskingGenerator,
+)
 import dinov2.distributed as distributed
 from dinov2.fsdp import FSDPCheckpointer
 from dinov2.logging import MetricLogger
@@ -21,7 +37,6 @@ from dinov2.utils.config import setup
 from dinov2.utils.utils import CosineScheduler
 
 from dinov2.train.ssl_meta_arch import SSLMetaArch
-
 
 torch.backends.cuda.matmul.allow_tf32 = True  # PyTorch 1.12 sets this to False by default
 logger = logging.getLogger("dinov2")
@@ -95,9 +110,9 @@ def build_schedulers(cfg):
     teacher_temp_schedule = CosineScheduler(**teacher_temp)
     last_layer_lr_schedule = CosineScheduler(**lr)
 
-    last_layer_lr_schedule.schedule[
-        : cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH
-    ] = 0  # mimicking the original schedules
+    last_layer_lr_schedule.schedule[: cfg.optim["freeze_last_layer_epochs"] * OFFICIAL_EPOCH_LENGTH] = (
+        0  # mimicking the original schedules
+    )
 
     logger.info("Schedulers ready.")
 
@@ -172,7 +187,17 @@ def do_train(cfg, model, resume=False):
         max_num_patches=0.5 * img_size // patch_size * img_size // patch_size,
     )
 
-    if cfg.train.cell_augmentation:
+    if cfg.train.get("path_augmentation", False):
+        data_transform = PathAugmentationDINO(
+            cfg.crops.global_crops_scale,
+            cfg.crops.local_crops_scale,
+            cfg.crops.local_crops_number,
+            global_crops_size=cfg.crops.global_crops_size,
+            local_crops_size=cfg.crops.local_crops_size,
+            hed_sigma=cfg.crops.get("hed_sigma", 0.05),
+            hed_p=cfg.crops.get("hed_p", 0.8),
+        )
+    elif cfg.train.cell_augmentation:
         data_transform = CellAugmentationDINO(
             cfg.crops.global_crops_scale,
             cfg.crops.local_crops_scale,
@@ -304,8 +329,22 @@ def do_train(cfg, model, resume=False):
 
 
 def main(args):
+    import os, sys
+    print(
+        f"[ENVDUMP pid={os.getpid()}] "
+        f"RANK={os.environ.get('RANK')} "
+        f"WORLD_SIZE={os.environ.get('WORLD_SIZE')} "
+        f"LOCAL_RANK={os.environ.get('LOCAL_RANK')} "
+        f"LOCAL_WORLD_SIZE={os.environ.get('LOCAL_WORLD_SIZE')} "
+        f"SLURM_PROCID={os.environ.get('SLURM_PROCID')} "
+        f"SLURM_LOCALID={os.environ.get('SLURM_LOCALID')} "
+        f"SLURM_NTASKS={os.environ.get('SLURM_NTASKS')} "
+        f"CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')}",
+        file=sys.stderr,
+        flush=True,
+    )
+    
     cfg = setup(args)
-
     model = SSLMetaArch(cfg).to(torch.device("cuda"))
     model.prepare_for_distributed_training()
 

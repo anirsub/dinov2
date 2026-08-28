@@ -1,0 +1,81 @@
+# ViT-B/14 DINOv2 pretraining on H&E histopathology tiles (TCGA), from scratch.
+# Target hardware: single node, 4x H200. Global batch = 4 * batch_size_per_gpu.
+#
+# Only fields that differ from ssl_default_config.yaml are set here; everything
+# else (loss weights, head dims, FSDP sharding, etc.) inherits the defaults.
+compute_precision:
+  grad_scaler: false          # not needed with bf16 (no loss scaling required)
+  teacher:
+    backbone:
+      sharding_strategy: NO_SHARD
+      mixed_precision: {param_dtype: bf16, reduce_dtype: bf16, buffer_dtype: fp32}
+    dino_head:
+      sharding_strategy: NO_SHARD
+      mixed_precision: {param_dtype: bf16, reduce_dtype: bf16, buffer_dtype: fp32}
+    ibot_head:
+      sharding_strategy: NO_SHARD
+      mixed_precision: {param_dtype: bf16, reduce_dtype: bf16, buffer_dtype: fp32}
+  student:
+    backbone:
+      sharding_strategy: NO_SHARD
+      mixed_precision: {param_dtype: bf16, reduce_dtype: bf16, buffer_dtype: fp32}
+    dino_head:
+      sharding_strategy: NO_SHARD
+      mixed_precision: {param_dtype: bf16, reduce_dtype: fp32, buffer_dtype: fp32}
+    ibot_head:
+      sharding_strategy: NO_SHARD
+      mixed_precision: {param_dtype: bf16, reduce_dtype: fp32, buffer_dtype: fp32}
+train:
+  dataset_path: PathologyWDS:root=/PATH/TO/TARS:manifest=manifest.jsonl
+  batch_size_per_gpu: 128          # 4 x 128 = global batch 512
+  num_workers: 10
+  OFFICIAL_EPOCH_LENGTH: 1250
+  cache_dataset: true
+  centering: sinkhorn_knopp        # more stable than EMA centering for SSL
+  cell_augmentation: false
+  pathology_augmentation: true     # use PathologyAugmentationDINO (HED jitter etc.)
+
+student:
+  arch: vit_base
+  patch_size: 16
+  drop_path_rate: 0.1              # lighter than the ViT-L default (0.3)
+  ffn_layer: mlp
+  block_chunks: 4
+  num_register_tokens: 0
+
+teacher:
+  momentum_teacher: 0.994          # slightly higher than default for a smaller model
+  warmup_teacher_temp: 0.04
+  teacher_temp: 0.07
+  warmup_teacher_temp_epochs: 30
+
+optim:
+  # Total iters = epochs * OFFICIAL_EPOCH_LENGTH = 100 * 1250 = 125,000.
+  # Bump epochs to 160 (=200k iters) once the smoke test is clean.
+  epochs: 100
+  weight_decay: 0.04
+  weight_decay_end: 0.4
+  base_lr: 0.004                   # for batch 1024; auto-scaled by sqrt rule
+  warmup_epochs: 10
+  min_lr: 1.0e-06
+  clip_grad: 3.0
+  freeze_last_layer_epochs: 1
+  patch_embed_lr_mult: 0.2
+  layerwise_decay: 0.9
+
+crops:
+  global_crops_scale:
+  - 0.48
+  - 1.0
+  local_crops_number: 8
+  local_crops_scale:
+  - 0.16
+  - 0.48
+  global_crops_size: 224
+  local_crops_size: 96
+  # HED stain jitter (moderate, Tellez et al.)
+  hed_sigma: 0.05
+  hed_p: 0.8
+
+evaluation:
+  eval_period_iterations: 12500

@@ -5,10 +5,12 @@
 
 from functools import partial
 import logging
+import os
 
 import torch
 from torch import nn
 
+# from dinov2.dinov2.layers.block import XFORMERS_AVAILABLE
 from dinov2.loss import DINOLoss, iBOTPatchLoss, KoLeoLoss
 from dinov2.models import build_model_from_cfg
 from dinov2.layers import DINOHead
@@ -18,11 +20,15 @@ from dinov2.fsdp import get_fsdp_wrapper, ShardedGradScaler, get_fsdp_modules, r
 
 from dinov2.models.vision_transformer import BlockChunk
 
-
 try:
     from xformers.ops import fmha
+
+    # get around needing xformers for cu13.0
+    XFORMERS_AVAILABLE = os.environ.get("XFORMERS_DISABLED") is None
 except ImportError:
-    raise AssertionError("xFormers is required for training")
+    # raise AssertionError("xFormers is required for training")
+    fmha = None
+    XFORMERS_AVAILABLE = False
 
 
 logger = logging.getLogger("dinov2")
@@ -262,8 +268,13 @@ class SSLMetaArch(nn.Module):
                 ]
 
         # 2: run
-        _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
-        outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
+        # _attn_bias, cat_inputs = fmha.BlockDiagonalMask.from_tensor_list(inputs_for_student_head_list)
+        # outputs_list = _attn_bias.split(self.student.dino_head(cat_inputs))
+        # replace with pure torch equivalent function so as to not use fmha from xformers
+        lengths = [t.shape[1] for t in inputs_for_student_head_list]  # remember splits
+        cat_inputs = torch.cat(inputs_for_student_head_list, dim=1)
+        cat_outputs = self.student.dino_head(cat_inputs)
+        outputs_list = list(cat_outputs.split(lengths, dim=1))
 
         # 3a: local crops cls tokens
         student_local_cls_tokens_after_head = outputs_list.pop(0).squeeze(0)
@@ -348,9 +359,20 @@ class SSLMetaArch(nn.Module):
     def fsdp_synchronize_streams(self):
         if self.need_to_synchronize_fsdp_streams:
             torch.cuda.synchronize()
-            self.student.dino_head._streams = (
-                self.teacher.dino_head._streams
-            ) = self.student.backbone._streams = self.teacher.backbone._streams
+            # _streams does not exist in an non FSDP setting. skip when NO_SHARD is the strategy
+            # nothing to synchronize
+            if all(
+                hasattr(m, "_streams")
+                for m in (
+                    self.student.dino_head,
+                    self.teacher.dino_head,
+                    self.student.backbone,
+                    self.teacher.backbone,
+                )
+            ):
+                self.student.dino_head._streams = self.teacher.dino_head._streams = self.student.backbone._streams = (
+                    self.teacher.backbone._streams
+                )
             self.need_to_synchronize_fsdp_streams = False
 
     def update_teacher(self, m):

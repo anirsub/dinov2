@@ -48,7 +48,7 @@ def _parse_dataset_str(dataset_str: str):
 
     for token in tokens[1:]:
         key, value = token.split("=")
-        assert key in ("root", "extra", "split", "mode", "wildcard")
+        assert key in ("root", "extra", "split", "mode", "wildcard", "backend", "max_open_handles", "manifest")
         kwargs[key] = value
 
     if name == "ImageNet":
