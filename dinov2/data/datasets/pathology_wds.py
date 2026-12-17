@@ -1,26 +1,44 @@
-# Pathology Webdataset (.tar of tiles) for DINOv2 SSL pre-training
+# Pathology tile dataset (per-slide .tar shards of JPEG tiles) for DINOv2 SSL pre-training.
 #
-# Assumes data files are uncompressed .tar of tiles per WSI, containing paired members "<key>.jpg", "<key>.json" as produced by original
-# tiling script. This class builds a flat index of (shard_path, jpg_member_name) across all shards (standard map-style dataset). This is to
-# make use of the DINOv2 SHARDED_INFINITE sampler and DataLoader
+# Shards are uncompressed tars as written by the tiling scripts: per tile a "<key>.jpg"
+# and a "<key>.json" member. This is a map-style dataset, so DINOv2's SHARDED_INFINITE
+# sampler and DataLoader work unchanged. Only __len__, get_image_data() and get_target()
+# are implemented; decoding and transforms come from ExtendedVisionDataset.
 #
-# We only implement __len__, get_target() and get_image_data(), decoding and transform are inherited from ExtendedVisionDataset
+# INDEX: three numpy arrays, one entry per tile (shard id int32, data offset int64, size
+# int32; 16 bytes per tile, about 2.8 GB for TCGA's 172.7M tiles), plus the list of
+# shard paths. Built once from the manifest (build_manifest.py: one JSON line per tile
+# with shard, name, offset, size), or by walking tar headers when there is no manifest.
+# Cached as .npy files and memory-mapped, so every rank and DataLoader worker on a node
+# shares one copy through the page cache. The previous index, a Python list of
+# (shard_id, name) tuples, cost about 25-30 GB per process and grew in every forked
+# worker as reference counting touched its pages.
+#
+# READ: one os.pread(fd, size, offset) per tile; each worker keeps a small LRU of open
+# file descriptors. The previous read path, tarfile.open + extractfile(name), parsed every
+# header in the tar for every tile: 546 ms per tile vs 1.4 us measured (LOGS 2026-12-01).
+#
+# Shards missing on this node (multi-node, each node holding a subset) are dropped at
+# load time, so one index serves any subset of the shards.
 
 import glob
-import tarfile
+import json
 import logging
-import time
 import os
-import pickle
-
+import shutil
+import tarfile
+import time
 from collections import OrderedDict
-from typing import Any, Callable, Optional
+from typing import Any, Callable, List, Optional, Tuple
+
+import numpy as np
 
 from .extended import ExtendedVisionDataset
 
 logger = logging.getLogger("dinov2")
-INDEX_CACHE_VERSION = 2
+INDEX_CACHE_VERSION = 3
 DEFAULT_MAX_OPEN_HANDLES = 64
+JPEG_SOI = b"\xff\xd8\xff"
 
 
 def get_local_rank_info():
@@ -29,18 +47,146 @@ def get_local_rank_info():
     return local_rank, local_world
 
 
-class PathologyWDS(ExtendedVisionDataset):
+# ---------------------------------------------------------------------------
+# Index building
+# ---------------------------------------------------------------------------
+def raw_scan_jpgs(shard: str) -> Optional[List[Tuple[int, int]]]:
+    """(data offset, size) of every .jpg member, by walking the 512-byte ustar headers.
+
+    Returns None for archives the walk can't handle (GNU long names, PAX headers,
+    unparseable sizes); the caller then falls back to tarfile.
     """
-    Map-style dataset over a directory of per-slide .tar shards
+    out = []
+    with open(shard, "rb") as f:
+        while True:
+            hdr = f.read(512)
+            if len(hdr) < 512 or hdr[:1] == b"\x00":
+                break
+            raw_name = hdr[0:100].split(b"\x00", 1)[0]
+            if raw_name == b"././@LongLink" or hdr[156:157] in (b"L", b"K", b"x", b"g"):
+                return None
+            size_field = hdr[124:136].split(b"\x00", 1)[0].strip()
+            try:
+                size = int(size_field, 8) if size_field else 0
+            except ValueError:
+                return None
+            offset = f.tell()
+            if raw_name.endswith(b".jpg"):
+                out.append((offset, size))
+            f.seek(offset + ((size + 511) // 512) * 512)
+    return out
+
+
+def scan_jpgs(shard: str) -> List[Tuple[int, int]]:
+    try:
+        out = raw_scan_jpgs(shard)
+        if out is not None:
+            return out
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"PathologyWDS: raw scan failed on {shard} ({e}); using tarfile")
+    try:
+        with tarfile.open(shard, "r") as tar:
+            return [(m.offset_data, m.size) for m in tar.getmembers() if m.isfile() and m.name.endswith(".jpg")]
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"PathologyWDS: skipping unreadable shard {shard}: {e}")
+        return []
+
+
+def parse_manifest(path: str) -> Tuple[List[str], np.ndarray, np.ndarray, np.ndarray]:
+    """(shard names, shard id, offset, size) from a JSONL manifest. Fields other than
+    shard / offset / size (e.g. name) are ignored. Uses pyarrow's streaming JSON reader
+    when available (multi-threaded), else the json module."""
+    t0 = time.time()
+    shards: dict = {}
+    parts = []
+    try:
+        import pyarrow as pa
+        import pyarrow.json as pj
+
+        schema = pa.schema([("shard", pa.string()), ("offset", pa.int64()), ("size", pa.int64())])
+        reader = pj.open_json(
+            path,
+            read_options=pj.ReadOptions(block_size=1 << 26),
+            parse_options=pj.ParseOptions(explicit_schema=schema, unexpected_field_behavior="ignore"),
+        )
+        for batch in reader:
+            cols = {n: batch.column(n) for n in ("shard", "offset", "size")}
+            for n, c in cols.items():
+                if c.null_count:
+                    raise ValueError(f"manifest {path}: {c.null_count} line(s) without {n!r}")
+            enc = cols["shard"].dictionary_encode()
+            local = np.array([shards.setdefault(s, len(shards)) for s in enc.dictionary.to_pylist()], np.int32)
+            parts.append(
+                (
+                    local[enc.indices.to_numpy(zero_copy_only=False)],
+                    cols["offset"].to_numpy(),
+                    cols["size"].to_numpy(),
+                )
+            )
+    except ImportError:
+        sid_buf, off_buf, size_buf = [], [], []
+        with open(path) as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                sid_buf.append(shards.setdefault(rec["shard"], len(shards)))
+                off_buf.append(rec["offset"])
+                size_buf.append(rec["size"])
+        parts.append((np.array(sid_buf, np.int32), np.array(off_buf, np.int64), np.array(size_buf, np.int64)))
+
+    if parts:
+        sid = np.concatenate([p[0] for p in parts]).astype(np.int32, copy=False)
+        off = np.concatenate([p[1] for p in parts]).astype(np.int64, copy=False)
+        size = np.concatenate([p[2] for p in parts])
+    else:
+        sid, off, size = np.zeros(0, np.int32), np.zeros(0, np.int64), np.zeros(0, np.int64)
+    if len(size) and (size.min() <= 0 or size.max() >= 2**31 or off.min() < 0):
+        raise ValueError(f"manifest {path}: offset/size out of range")
+    names = [None] * len(shards)
+    for s, i in shards.items():
+        names[i] = s
+    logger.info(f"PathologyWDS: parsed {len(sid):,d} manifest lines, {len(names):,d} shards in {time.time() - t0:.0f}s")
+    return names, sid, off, size.astype(np.int32)
+
+
+def scan_shards(paths: List[str], workers: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(shard id, offset, size) for every .jpg in `paths`, in a thread pool."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    t0, last = time.time(), time.time()
+    results = [None] * len(paths)
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        for k, (i, r) in enumerate(ex.map(lambda i: (i, scan_jpgs(paths[i])), range(len(paths))), 1):
+            results[i] = r
+            if time.time() - last > 30 or k == len(paths):
+                last = time.time()
+                logger.info(f"PathologyWDS: scanned {k:,d}/{len(paths):,d} shards ({time.time() - t0:.0f}s)")
+    counts = np.array([len(r) for r in results], np.int64)
+    sid = np.repeat(np.arange(len(paths), dtype=np.int32), counts)
+    flat = [t for r in results for t in r]
+    off = np.array([t[0] for t in flat], np.int64)
+    size = np.array([t[1] for t in flat], np.int32)
+    return sid, off, size
+
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+class PathologyWDS(ExtendedVisionDataset):
+    """Map-style dataset over a directory of per-slide .tar shards.
 
     Args:
         root: directory containing the tar shards
-        wildcard: glob selecting shards. Default "*.tar"
+        manifest: JSONL manifest (absolute, or relative to root) with shard, offset, size
+            per tile. Without it, the shards matching `wildcard` are scanned.
+        wildcard: glob selecting shards when there is no manifest. Default "*.tar"
         transform: DINOv2 image transform
-        backend: "tarfile" or "mmap", stdlib or wids MMIndexedTar
-        cache_index: flag to cache index locally for performance
-        max_open_handles: per worker LRU cap for open shard readers
-
+        backend: "pread", the only read path (the old "tarfile" / "mmap" ones are gone)
+        cache_index: keep the index as .npy files next to the manifest (or in root) and
+            memory-map it. Without the cache every rank builds its own copy in memory.
+        max_open_handles: per-worker LRU cap on open shard file descriptors
+        num_workers: threads for scanning shards (no-manifest index build only)
     """
 
     def __init__(
@@ -51,422 +197,228 @@ class PathologyWDS(ExtendedVisionDataset):
         transform: Optional[Callable] = None,
         transforms: Optional[Callable] = None,
         target_transform: Optional[Callable] = None,
-        backend: str = "tarfile",
+        backend: str = "pread",
         cache_index: bool = True,
         max_open_handles: int = DEFAULT_MAX_OPEN_HANDLES,
         num_workers: int = 16,
         manifest: Optional[str] = None,
     ) -> None:
         super().__init__(root=root, transform=transform, target_transform=target_transform)
-        if backend not in ["tarfile", "mmap"]:
-            raise ValueError(f"Backed must be one of 'tarfile' or 'mmap', got {backend!r}")
-        self.root = root
+        if backend != "pread":
+            raise ValueError(
+                f"PathologyWDS: backend {backend!r} was removed; tiles are read with os.pread at "
+                f"their index offsets (backend='pread')"
+            )
+        self.root = os.path.abspath(root)
         self.wildcard = wildcard
-        self.backend = backend
-        self.cache_index = cache_index
+        self.cache_index = cache_index if not isinstance(cache_index, str) else cache_index.lower() != "false"
         self.max_open_handles = max(1, int(max_open_handles))
         self.num_workers = max(1, int(num_workers))
-        self.manifest = manifest
+        self.manifest = None
+        if manifest is not None:
+            self.manifest = manifest if os.path.isabs(manifest) else os.path.join(self.root, manifest)
 
-        self._handles: "OrderedDict[int, Any]" = OrderedDict()
-        self._handle_pid: Optional[int] = None
+        self._fds: "OrderedDict[int, int]" = OrderedDict()
+        self._fd_pid: Optional[int] = None
+        self._index_dir: Optional[str] = None  # set when the arrays are memory-mapped from it
 
-        self._shards: list = []
-        self._index: list = []
+        t0 = time.time()
+        self._load_index()
+        if len(self._tile_shard) == 0:
+            raise RuntimeError(f"PathologyWDS: no tiles found under {self.root}")
+        self._check_sample()
+        logger.info(
+            f"PathologyWDS: {len(self._tile_shard):,d} tiles across {len(self._shards):,d} shards "
+            f"(index ready in {time.time() - t0:.0f}s"
+            + (", memory-mapped)" if self._index_dir else ", in memory)")
+        )
 
+    # ---------------- index ----------------
+    def _cache_dir(self) -> str:
         if self.manifest is not None:
-            self._load_from_manifest()
-        else:
-            self._build_or_load_index()
-        if len(self._index) == 0:
-            raise RuntimeError(f"PathologyWDS: no tiles found under {root}/{wildcard}")
-        logger.info(
-            f"PathologyWDS[{self.backend}]: {len(self._index):,d} tiles"
-            f"across {len(self._shards):,d} shards ({wildcard})"
-        )
-
-    # index things
-
-    def _load_from_manifest(self) -> None:
-        import json
-
-        path = self.manifest
-        if not os.path.isabs(path):
-            path = os.path.join(self.root, path)
-        logger.info(f"Pathology WDS: loading index from manifest {path}")
-
-        shard_ids: dict = {}
-        present: dict = {}
-        self._shards = []
-        self._index = []
-        skipped_missing = 0
-
-        with open(path, "r") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                base = rec["shard"]
-                if base not in present:
-                    present[base] = os.path.exists(os.path.join(self.root, base))
-                if not present[base]:
-                    skipped_missing += 1
-                    continue
-                sid = shard_ids.get(base)
-                if sid is None:
-                    sid = len(self._shards)
-                    shard_ids[base] = sid
-                    self._shards.append(os.path.join(self.root, base))
-                self._index.append((sid, rec["name"]))
-
-        logger.info(
-            f"PathologyWDS: manifest gave {len(self._index):,d} tiles across "
-            f"{len(self._shards):,d} shards present under {self.root}"
-            + (f" ({skipped_missing:,d} tiles skipped: shard not on this node)" if skipped_missing else "")
-        )
-
-    def _index_cache_path(self) -> str:
+            return self.manifest + ".index"
         safe = self.wildcard.replace("*", "star").replace("/", "_").replace(".", "")
-        print(f"index cache path: {os.path.join(self.root, f".pathology_wds_index_{safe}.pkl")}")
-        return os.path.join(self.root, f".pathology_wds_index_{safe}.pkl")
+        return os.path.join(self.root, f".pathology_wds_index_{safe}")
 
-    def _load_cache(self):
-        cache_path = self._index_cache_path()
-        if not (self.cache_index and os.path.exists(cache_path)):
-            return None
-        try:
-            with open(cache_path, "rb") as f:
-                payload = pickle.load(f)
-            if (
-                isinstance(payload, dict)
-                and payload.get("version") == INDEX_CACHE_VERSION
-                and isinstance(payload.get("shards"), list)
-                and isinstance(payload.get("index"), list)
-            ):
-                return payload["shards"], payload["index"]
-            logger.warning(f"PathologyWDS: index cache {cache_path} incompatible(version/format); rebuilding")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"PathologyWDS: failed to load index cache ({e}); rebuilding")
-        return None
-
-    @staticmethod
-    def _scan_shard(args):
-        shard_id, shard = args
-        try:
-            names = PathologyWDS._raw_scan_names(shard)
-            if names is not None:
-                return shard_id, names
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"PathologyWDS: raw scan failed on {shard} ({e}); using tarfile")
-        # fallback: robust but slow
-        try:
-            with tarfile.open(shard, "r") as tar:
-                names = [n for n in tar.getnames() if n.endswith(".jpg")]
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"PathologyWDS: skipping unreadable shard {shard}: {e}")
-            names = []
-        return shard_id, names
-
-    @staticmethod
-    def _raw_scan_names(shard):
-        """faster that tar.getmembers() and tar.getname() by just walking the ustart headers to get the .jpg member names"""
-        names = []
-        with open(shard, "rb") as f:
-            while True:
-                hdr = f.read(512)
-                if len(hdr) < 512 or hdr[:1] == b"\x00":
-                    break
-                raw_name = hdr[0:100].split(b"\x00", 1)[0]
-                # GNU long-name / PAX extension entries -> bail to tarfile
-                if raw_name in (b"././@LongLink",) or hdr[156:157] in (b"L", b"K", b"x", b"g"):
-                    return None
-                name = raw_name.decode("utf-8", "replace")
-                size_field = hdr[124:136].split(b"\x00", 1)[0].strip()
-                try:
-                    size = int(size_field, 8) if size_field else 0
-                except ValueError:
-                    return None  # unparseable size -> fall back
-                offset_data = f.tell()
-                if name.endswith(".jpg"):
-                    names.append(name)
-                f.seek(offset_data + ((size + 511) // 512) * 512)
-        return names
-
-    def _build_index(self):
+    def _source_key(self) -> dict:
+        """What the cached index was built from; a mismatch means rebuild."""
+        if self.manifest is not None:
+            st = os.stat(self.manifest)
+            return {"manifest": self.manifest, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
         shards = sorted(glob.glob(os.path.join(self.root, self.wildcard)))
-        logger.info(
-            f"PathologyWDS: scanning {len(shards)} shard(s) with " f"{self.num_workers} worker(s) to build index..."
-        )
-        index = []
-        if self.num_workers > 1 and len(shards) > 1:
-            from concurrent.futures import ThreadPoolExecutor
+        return {
+            "glob": os.path.join(self.root, self.wildcard),
+            "shards": [os.path.basename(s) for s in shards],
+            "sizes": [os.path.getsize(s) for s in shards],
+        }
 
-            with ThreadPoolExecutor(max_workers=self.num_workers) as ex:
-                for shard_id, names in ex.map(self._scan_shard, enumerate(shards)):
-                    for name in names:
-                        index.append((shard_id, name))
+    def _build(self):
+        if self.manifest is not None:
+            logger.info(f"PathologyWDS: building index from manifest {self.manifest}")
+            names, sid, off, size = parse_manifest(self.manifest)
         else:
-            for shard_id, shard in enumerate(shards):
-                _, names = self._scan_shard((shard_id, shard))
-                for name in names:
-                    index.append((shard_id, name))
-        return shards, index
+            paths = sorted(glob.glob(os.path.join(self.root, self.wildcard)))
+            logger.info(f"PathologyWDS: scanning {len(paths):,d} shard(s) to build the index")
+            names = [os.path.basename(p) for p in paths]
+            sid, off, size = scan_shards(paths, self.num_workers)
+        return names, sid, off, size
 
-    def _write_cache(self, shards, index):
-        if not self.cache_index:
-            return
-        cache_path = self._index_cache_path()
+    def _write_cache(self, cache_dir, key, names, sid, off, size) -> bool:
+        tmp = f"{cache_dir}.tmp.{os.getpid()}"
         try:
-            tmp = cache_path + f".tmp.{os.getpid()}"
-            with open(tmp, "wb") as f:
-                pickle.dump(
-                    {"version": INDEX_CACHE_VERSION, "shards": shards, "index": index},
-                    f,
-                    protocol=pickle.HIGHEST_PROTOCOL,
-                )
-            os.replace(tmp, cache_path)
-            logger.info(f"PathologyWDS: wrote index cache to {cache_path}")
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"Path0logyWDS: could not write index cache {e}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            os.makedirs(tmp)
+            np.save(os.path.join(tmp, "shard.npy"), sid)
+            np.save(os.path.join(tmp, "offset.npy"), off)
+            np.save(os.path.join(tmp, "size.npy"), size)
+            with open(os.path.join(tmp, "shards.json"), "w") as f:
+                json.dump(names, f)
+            with open(os.path.join(tmp, "meta.json"), "w") as f:
+                json.dump({"version": INDEX_CACHE_VERSION, "n_tiles": int(len(sid)), "source": key}, f)
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            os.replace(tmp, cache_dir)  # readers wait for the complete directory
+            logger.info(f"PathologyWDS: wrote index cache {cache_dir}")
+            return True
+        except OSError as e:
+            logger.warning(f"PathologyWDS: could not write index cache {cache_dir} ({e})")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return False
 
-    def _build_or_load_index(self) -> None:
-        # valid cache exists so just load it
-        cached = self._load_cache()
-        if cached is not None:
-            self._shards, self._index = cached
-            logger.info(f"PathologyWDS: loaded cached index ({len(self._index):,d} tiles)")
-            return
+    def _read_cache(self, cache_dir, key):
+        try:
+            with open(os.path.join(cache_dir, "meta.json")) as f:
+                meta = json.load(f)
+            if meta.get("version") != INDEX_CACHE_VERSION or meta.get("source") != key:
+                return None
+            with open(os.path.join(cache_dir, "shards.json")) as f:
+                names = json.load(f)
+            arrs = [np.load(os.path.join(cache_dir, f"{n}.npy"), mmap_mode="r") for n in ("shard", "offset", "size")]
+            if any(len(a) != meta["n_tiles"] for a in arrs):
+                return None
+            return (names, *arrs)
+        except (OSError, ValueError, KeyError):
+            return None
 
-        # no cache yet, index is built per node. each nodes owns its local shard and its local cache
-        # index is built in the local_rank 0
-        local_rank, local_world = get_local_rank_info()
-
-        if local_world <= 1:
-            shards, index = self._build_index()
-            self._write_cache(shards, index)
-            self._shards, self._index = shards, index
-            return
-
-        cache_path = self._index_cache_path()
-        if local_rank == 0:
-            shards, index = self._build_index()
-            self._write_cache(shards, index)
-            self._shards, self._index = shards, index
-        else:
-            if not self._cache_index:
-                self._shards, self._index = self._build_index()
-                return
-            waited = 0.0
-            poll, timeout = 2.0, 3600.00
-            while not os.path.exists(cache_path):
-                time.sleep(poll)
-                waited += poll
-                if waited >= timeout:
-                    logger.warning(
-                        f"PathologWDS: local_rank {local_rank} timed out waiting for " f"{cache_path}; building locally"
-                    )
-                    self._shards, self._index = self._build_index()
-                    return
-            time.sleep(1.0)
-            cached = self._load_cache()
-            if cached is None:
-                logger.warning(f"PathologyWDS: local_rank {local_rank} could not load node cache: building locally")
-                self._shards, self._index = self._build_index()
+    def _load_index(self) -> None:
+        key = self._source_key()
+        cache_dir = self._cache_dir()
+        got = self._read_cache(cache_dir, key) if self.cache_index else None
+        if got is None and self.cache_index:
+            local_rank, local_world = get_local_rank_info()
+            if local_rank == 0:
+                built = self._build()
+                if self._write_cache(cache_dir, key, *built):
+                    got = self._read_cache(cache_dir, key)
+                if got is None:
+                    got = built
             else:
-                self._shards, self._index = cached
-                logger.info(
-                    f"PathologyWDS: local_rank {local_rank} loaded index from node-local cache "
-                    f"(waited {waited:.0f}s)"
+                t0 = time.time()
+                while got is None and time.time() - t0 < 7200:
+                    time.sleep(2.0)
+                    got = self._read_cache(cache_dir, key)
+                if got is None:
+                    logger.warning(f"PathologyWDS: local rank {local_rank}: no index cache after 2 h; building")
+                    got = self._build()
+                else:
+                    logger.info(f"PathologyWDS: local rank {local_rank}: loaded index (waited {time.time() - t0:.0f}s)")
+        elif got is None:
+            got = self._build()
+        names, sid, off, size = got
+        self._index_dir = cache_dir if isinstance(sid, np.memmap) else None
+
+        # drop tiles whose shard is not on this node
+        present = np.array([os.path.exists(os.path.join(self.root, n)) for n in names], bool)
+        if not present.all():
+            keep = present[np.asarray(sid)]
+            logger.info(
+                f"PathologyWDS: {int((~present).sum()):,d} of {len(names):,d} shards not under {self.root}; "
+                f"{int((~keep).sum()):,d} tiles skipped"
+            )
+            idx = np.flatnonzero(keep)
+            sid, off, size = np.asarray(sid)[idx], np.asarray(off)[idx], np.asarray(size)[idx]
+            self._index_dir = None  # filtered copy lives in memory
+        self._shards = [os.path.join(self.root, n) for n in names]
+        self._tile_shard, self._tile_off, self._tile_size = sid, off, size
+
+    def _check_sample(self, k: int = 16) -> None:
+        """A few tiles must start with a JPEG marker and lie inside their shard, which
+        catches a manifest whose offsets point at tar headers instead of member data."""
+        rng = np.random.default_rng(0)
+        for i in rng.choice(len(self._tile_shard), size=min(k, len(self._tile_shard)), replace=False):
+            s, off, n = int(self._tile_shard[i]), int(self._tile_off[i]), int(self._tile_size[i])
+            path = self._shards[s]
+            if off + n > os.path.getsize(path):
+                raise RuntimeError(f"PathologyWDS: tile {i} ({off}+{n}) runs past the end of {path}")
+            head = os.pread(self._fd(s), 3, off)
+            if head != JPEG_SOI:
+                raise RuntimeError(
+                    f"PathologyWDS: tile {i} at offset {off} of {path} starts with {head!r}, not a JPEG "
+                    f"marker; the index offsets must be member data offsets (tarfile offset_data)"
                 )
 
-        # cache_path = self._index_cache_path()
-        # if self.cache_index and os.path.exists(cache_path):
-        #     # load cache if available
-        #     try:
-        #         with open(cache_path, "rb") as f:
-        #             self._shards, self._index = pickle.load(f)
-        #         logger.info(f"PathologyWDS: loaded cached index from {cache_path}")
-        #         return
-        #     except Exception as e:
-        #         logger.warning(f"PathologWDS: failed to load index cache ({e}); rebuilding")
-
-        # shards = sorted(glob.glob(os.path.join(self.root, self.wildcard)))
-        # logger.info(f"PathologyWDS: scanning {len(shards)} shard(s) to build index ...")
-
-        # self._shards = shards
-        # self._index = []
-        # for shard_id, shard in enumerate(self._shards):
-        #     try:
-        #         with tarfile.open(shard, "r") as tar:
-        #             for name in tar.getnames():
-        #                 if name.endswith(".jpg"):
-        #                     self._index.append((shard_id, name))
-        #     except Exception as e:
-        #         logger.warning(f"PathologyWDS: skipping unreadable shard {shard}: {e}")
-
-        # # if you just built the index then cache it
-        # if self.cache_index:
-        #     try:
-        #         payload = {
-        #             "version": INDEX_CACHE_VERSION,
-        #             "shards": self._shards,
-        #             "index": self._index,
-        #         }
-        #         with open(cache_path, "wb") as f:
-        #             pickle.dump(payload, f, protocol=pickle.HIGHEST_PROTOCOL)
-        #         logger.info(f"PathologyWDS: wrote index cache to {cache_path}")
-        #     except Exception as e:
-        #         logger.warning(f"PathologyWDS: could not write index cachce({e})")
-
-    def _reset_handles_if_forked(self) -> None:
+    # ---------------- reads ----------------
+    def _fd(self, shard_id: int) -> int:
         pid = os.getpid()
-        if self._handle_pid != pid:
-            self._handles = OrderedDict()
-            self._handle_pid = pid
+        if self._fd_pid != pid:  # forked worker: never share descriptors with the parent
+            self._fds, self._fd_pid = OrderedDict(), pid
+        fd = self._fds.get(shard_id)
+        if fd is not None:
+            self._fds.move_to_end(shard_id)
+            return fd
+        while len(self._fds) >= self.max_open_handles:
+            _, old = self._fds.popitem(last=False)
+            try:
+                os.close(old)
+            except OSError:
+                pass
+        fd = os.open(self._shards[shard_id], os.O_RDONLY)
+        self._fds[shard_id] = fd
+        return fd
 
-    def _evict_if_needed(self, keep_shard_id: int) -> None:
-        while len(self._handles) > self.max_open_handles:
-            evicted = False
-            for sid in list(self._handles.keys()):
-                if sid == keep_shard_id:
-                    continue
-                old = self._handles.pop(sid)
-                try:
-                    old.close()
-                except Exception:  # noqa: BLE001
-                    pass
-                evicted = True
-                break
-            if not evicted:
-                break
+    def __getstate__(self):
+        # descriptors are per process; memory-mapped arrays are reopened rather than
+        # pickled (pickling a memmap copies the whole array into every worker)
+        state = self.__dict__.copy()
+        state["_fds"], state["_fd_pid"] = OrderedDict(), None
+        if self._index_dir is not None:
+            for k in ("_tile_shard", "_tile_off", "_tile_size"):
+                state[k] = None
+        return state
 
-    def _get_handle(self, shard_id: int):
-        # try to get handle if created
-        self._reset_handles_if_forked()
-        handle = self._handles.get(shard_id)
-        if handle is not None:
-            self._handles.move_to_end(shard_id)
-            return handle
-        else:
-            # if not then retrieve from shards
-            shard_path = self._shards[shard_id]
-            if self.backend == "tarfile":
-                handle = tarfile.open(shard_path, "r")
-            else:
-                from wids.wids_mmtar import MMIndexedTar
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self._index_dir is not None and self._tile_shard is None:
+            self._tile_shard, self._tile_off, self._tile_size = (
+                np.load(os.path.join(self._index_dir, f"{n}.npy"), mmap_mode="r") for n in ("shard", "offset", "size")
+            )
 
-                handle = MMIndexedTar(shard_path, verbose=False)
-
-            if handle is None:
-                raise RuntimeError(f"PathologyWDS: {self.backend} reader returned None for {shard_path}")
-        self._handles[shard_id] = handle
-        self._evict_if_needed(keep_shard_id=shard_id)
-        return handle
-
-    # vision dataset required funcs
     def __len__(self) -> int:
-        return len(self._index)
+        return len(self._tile_shard)
 
     def get_image_data(self, index: int) -> bytes:
-        shard_id, member = self._index[index]
-        handle = self._get_handle(shard_id)
-        if self.backend == "tarfile":
-            f = handle.extractfile(member)
-            if f is None:
-                raise RuntimeError(f"PathologyWDS: could not extract {member} from {self._shards[shard_id]}")
-            return f.read()
-        else:
-            _name, data = handle.get_by_name(member)
-            return bytes(data)
+        s, off, n = int(self._tile_shard[index]), int(self._tile_off[index]), int(self._tile_size[index])
+        data = os.pread(self._fd(s), n, off)
+        if len(data) != n:
+            raise IOError(f"PathologyWDS: short read {len(data)}/{n} bytes at {off} in {self._shards[s]}")
+        return data
 
     def get_target(self, index: int) -> Any:
-        """dummy for now (SSL)"""
+        """dummy (SSL)"""
         return 0
 
 
-"""
-export LD_LIBRARY_PATH=$CONDA_PREFIX/lib:$LD_LIBRARY_PATH
+if __name__ == "__main__":
+    # Build the index cache ahead of a training job (otherwise local rank 0 builds it at
+    # startup while the other ranks wait):
+    #   python -m dinov2.data.datasets.pathology_wds --root TILES [--manifest manifest.jsonl]
+    import argparse
 
-# debug stuff for index building:
-# single shard scan
-python -c "
-import time
-from dinov2.data.datasets.pathology_wds import PathologyWDS
-import glob
-shard = sorted(glob.glob('/opt/gpudata/tcga-primary-tumor-dx-tiles/*.tar'))[0]
-print('scanning', shard)
-t = time.time()
-names = PathologyWDS._raw_scan_names(shard)
-print(f'{len(names) if names else 0} jpgs in {time.time()-t:.2f}s (None={names is None})')
-"
-# all shards
-python -c "
-import glob, time
-from dinov2.data.datasets.pathology_wds import PathologyWDS
-for s in sorted(glob.glob('/opt/gpudata/tcga-primary-tumor-dx-tiles/*.tar')):
-    t=time.time(); n=PathologyWDS._raw_scan_names(s)
-    dt=time.time()-t
-    if dt > 1.0 or n is None: print('SLOW/BAD:', s, dt, 'None' if n is None else len(n))
-print('done scanning all')
-"
-
-# cold storage
-TCGA-ZU-A8S4-01Z-00-DX1_90E3AC43-66E2-41E6-8253-487B95B4D7C9.tar
-python3 -c "
-import time, glob, os
-shards = sorted(glob.glob('/opt/gpudata/tcga-primary-tumor-dx-tiles/*.tar'))
-s = shards[150]  # middle, likely cold
-# s = glob.glob("/opt/gpudata/tcga-primary-tumor-dx-tiles/TCGA-ZU-A8S4-01Z-00-DX1_90E3AC43-66E2-41E6-8253-487B95B4D7C9.tar")
-t=time.time(); fd=open(s,'rb'); print(f'open: {time.time()-t:.3f}s')
-t=time.time(); h=fd.read(512); print(f'read 512B: {time.time()-t:.3f}s')
-t=time.time(); fd.seek(0,2); sz=fd.tell(); print(f'seek-to-end (size={sz/1e6:.0f}MB): {time.time()-t:.3f}s')
-fd.close()
-"
-
-python3 -c "
-import time, glob
-from dinov2.data.datasets.pathology_wds import PathologyWDS
-s = sorted(glob.glob('/opt/gpudata/tcga-primary-tumor-dx-tiles/*.tar'))[5000]
-t=time.time(); n=PathologyWDS._raw_scan_names(s); print(f'{len(n) if n else n} names in {time.time()-t:.3f}s')
-"
-
-python3 -c "
-import cProfile, pstats, glob, time, io
-shards = sorted(glob.glob('/opt/gpudata/tcga-primary-tumor-dx-tiles/*.tar'))
-s = shards[5000]
-
-# raw inline copy of the scan so cProfile sees the lines
-def scan(path):
-    names=[]
-    with open(path,'rb') as f:
-        while True:
-            hdr=f.read(512)
-            if len(hdr)<512 or hdr[:1]==b'\x00': break
-            raw=hdr[0:100].split(b'\x00',1)[0]
-            name=raw.decode('utf-8','replace')
-            size=int(hdr[124:136].split(b'\x00',1)[0].strip() or b'0',8)
-            off=f.tell()
-            if name.endswith('.jpg'): names.append(name)
-            f.seek(off+((size+511)//512)*512)
-    return names
-
-# count how many members total (jpg + json + maybe others?)
-def count_all(path):
-    n=0; kinds={}
-    with open(path,'rb') as f:
-        while True:
-            hdr=f.read(512)
-            if len(hdr)<512 or hdr[:1]==b'\x00': break
-            name=hdr[0:100].split(b'\x00',1)[0].decode('utf-8','replace')
-            size=int(hdr[124:136].split(b'\x00',1)[0].strip() or b'0',8)
-            typ=hdr[156:157]
-            kinds[typ]=kinds.get(typ,0)+1
-            n+=1
-            f.seek(f.tell()+((size+511)//512)*512)
-    return n, kinds
-
-t=time.time(); total,kinds=count_all(s); print(f'TOTAL members: {total} in {time.time()-t:.2f}s, typeflags={kinds}')
-cProfile.run('scan(s)','/tmp/prof.out')
-p=pstats.Stats('/tmp/prof.out'); p.sort_stats('cumulative'); p.print_stats(12)
-"
-"""
+    ap = argparse.ArgumentParser(description="build the PathologyWDS index cache")
+    ap.add_argument("--root", required=True)
+    ap.add_argument("--manifest")
+    ap.add_argument("--wildcard", default="*.tar")
+    ap.add_argument("--num-workers", type=int, default=16)
+    a = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    ds = PathologyWDS(root=a.root, manifest=a.manifest, wildcard=a.wildcard, num_workers=a.num_workers)
+    print(f"{len(ds):,d} tiles, {len(ds._shards):,d} shards, index dir {ds._index_dir}")
